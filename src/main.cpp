@@ -17,18 +17,30 @@
 const uint16_t EEPROM_SIGNATURE = 0x5048;
 const char *AP_SSID = "PHTester";
 const char *AP_PASS = "12345678";
+float smoothedMV = 0.0f;
+const float SMOOTH_ALPHA = 0.25f; // 0.0 = no update, 1.0 = immediate (tune 0.1..0.4)
 
 // ADC / sampling settings (ESP8266)
 const int ADC_MAX_READING = 1023;   // 10-bit ADC
 const float ADC_REF_VOLTAGE = 1.0f; // ADC ref ~1.0V for many boards
 const float VOLTAGE_DIVIDER_RATIO = 3.3f; // if board divides 0-3.3V -> 0-1.0V
 const int PH_SENSOR_PIN = A0;
-const int SAMPLE_COUNT = 40;
-const int SAMPLE_DELAY_MS = 2;
-const int DROP_EXTREME = 5;
+
+// Increase the samples per reading to reduce per-sample noise.
+// If calibration is too slow, reduce SAMPLE_COUNT or SAMPLE_DELAY_MS.
+const int SAMPLE_COUNT = 60;
+const int SAMPLE_DELAY_MS = 4;
+const int DROP_EXTREME = 6;
+
+// Stability window: how many round-averages we take to decide stability
 const int STABLE_ROUNDS = 8;
-const uint32_t STABLE_DELAY_MS = 500;
-const float STABLE_THRESHOLD_MV = 3.0f; // p2p threshold for stability
+const uint32_t STABLE_DELAY_MS = 500; // delay between rounds (ms)
+
+// Stability criteria: both peak-to-peak and stddev must be low
+const float STABLE_THRESHOLD_MV = 6.0f;        // p2p threshold (mV) — relax/tighten as needed
+const float STABLE_STDDEV_THRESHOLD_MV = 1.5f; // standard deviation threshold (mV)
+const int STABLE_CONSISTENT_REQUIRED = 4;      // consecutive stable readings needed inside the window
+const int STABLE_MAX_ATTEMPTS = 5;             // perform several windows before failing
 
 // OLED (SH1106 128x64) on I2C (D1=D2 pins)
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
@@ -121,20 +133,74 @@ uint32_t readADCmV_avg() {
 // blocking stability measurement used by /cal endpoint
 // returns avg mV if stable, or 0 on failure
 float waitForStableMeasurement() {
-  float readings[STABLE_ROUNDS];
-  for (int r = 0; r < STABLE_ROUNDS; ++r) {
-    readings[r] = (float)readADCmV_avg();
-    delay(STABLE_DELAY_MS);
+  // Attempt several windows (each window = STABLE_ROUNDS samples)
+  for (int attempt = 0; attempt < STABLE_MAX_ATTEMPTS; ++attempt) {
+    float readings[STABLE_ROUNDS];
+
+    // gather STABLE_ROUNDS averaged readings
+    for (int r = 0; r < STABLE_ROUNDS; ++r) {
+      readings[r] = (float)readADCmV_avg();
+      delay(STABLE_DELAY_MS);
+    }
+
+    // compute min, max, mean
+    float mn = readings[0], mx = readings[0], sum = 0.0f;
+    for (int r = 0; r < STABLE_ROUNDS; ++r) {
+      if (readings[r] < mn) mn = readings[r];
+      if (readings[r] > mx) mx = readings[r];
+      sum += readings[r];
+    }
+    float p2p = mx - mn;
+    float mean = sum / STABLE_ROUNDS;
+
+    // compute sample standard deviation
+    float ssum = 0.0f;
+    for (int r = 0; r < STABLE_ROUNDS; ++r) {
+      float d = readings[r] - mean;
+      ssum += d * d;
+    }
+    float stddev = sqrtf(ssum / (float)STABLE_ROUNDS); // population stddev is fine here
+
+    // If both p2p and stddev are within thresholds -> accept the mean
+    if (p2p <= STABLE_THRESHOLD_MV && stddev <= STABLE_STDDEV_THRESHOLD_MV) {
+      return mean;
+    }
+
+    // Otherwise try to find a consecutive stable sub-run inside readings:
+    int bestLen = 0;
+    int curLen = 0;
+    int bestStart = -1;
+    for (int r = 0; r < STABLE_ROUNDS; ++r) {
+      if (fabsf(readings[r] - mean) <= STABLE_STDDEV_THRESHOLD_MV) {
+        curLen++;
+      // possible start is implied by r - curLen + 1 if you need it later
+      }
+      else {
+        if (curLen > bestLen) {
+          bestLen = curLen;
+          bestStart = r - curLen;
+        }
+        curLen = 0;
+      }
+    }
+    // final tail check
+    if (curLen > bestLen) {
+      bestLen = curLen;
+      bestStart = STABLE_ROUNDS - curLen;
+    }
+
+    if (bestLen >= STABLE_CONSISTENT_REQUIRED && bestStart >= 0) {
+      // compute average of that stable sub-run and accept it
+      float subSum = 0.0f;
+      for (int i = 0; i < bestLen; ++i) subSum += readings[bestStart + i];
+      return subSum / (float)bestLen;
+    }
+
+    // not stable: small delay before next attempt to give probe time to settle
+    delay(200);
   }
-  float mn = readings[0], mx = readings[0], sum = 0;
-  for (int r = 0; r < STABLE_ROUNDS; ++r) {
-    if (readings[r] < mn) mn = readings[r];
-    if (readings[r] > mx) mx = readings[r];
-    sum += readings[r];
-  }
-  float p2p = mx - mn;
-  float avg = sum / STABLE_ROUNDS;
-  if (p2p <= STABLE_THRESHOLD_MV) return avg;
+
+  // all attempts failed
   return 0.0f;
 }
 
@@ -208,49 +274,62 @@ String getPage() {
 
   // CSS (compact)
   page += R"CSS(<style>
-  :root{--primary:#2A5C8A;--light:#F8F9FA;--dark:#2D3748}
-  body{font-family:Segoe UI,Arial,Helvetica,sans-serif;margin:18px;background:linear-gradient(135deg,#eaf6fb 0%,#f7f9fb 100%);color:var(--dark)}
-  .container{max-width:980px;margin:0 auto;background:#fff;padding:18px;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,0.06)}
-  h1{text-align:center;color:var(--primary);margin-top:0}
-  .grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-  .card{background:var(--light);padding:12px;border-radius:10px}
-  .label{font-weight:700;color:#556b7a;margin:0 0 6px 0}
-  .value{font-weight:800;font-size:1.6rem;color:var(--dark)}
-  button{background:var(--primary);color:#fff;border:0;padding:10px 12px;border-radius:8px;cursor:pointer;font-weight:700}
+  :root{--primary:#2A5C8A;--light:#F8F9FA;--dark:#2D3748;--success:#4CAF50;--danger:#F44336;--warning:#FF9800}
+  body{font-family:Segoe UI,Arial,Helvetica,sans-serif;margin:0;background:linear-gradient(135deg,#eaf6fb 0%,#f7f9fb 100%);color:var(--dark);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
+  .container{max-width:980px;width:100%;background:#fff;padding:24px;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,0.08)}
+  h1{text-align:center;color:var(--primary);margin-top:0;margin-bottom:24px;font-weight:600;font-size:1.8rem}
+  .grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .card{background:var(--light);padding:16px;border-radius:12px;box-shadow:0 4px 6px rgba(0,0,0,0.03)}
+  .label{font-weight:600;color:#556b7a;margin:0 0 8px 0;font-size:0.9rem;text-transform:uppercase;letter-spacing:0.5px}
+  .value{font-weight:700;font-size:1.8rem;color:var(--dark);margin:0}
+  button{background:var(--primary);color:#fff;border:0;padding:12px 16px;border-radius:8px;cursor:pointer;font-weight:600;transition:all 0.2s;box-shadow:0 2px 4px rgba(0,0,0,0.1)}
+  button:hover{transform:translateY(-2px);box-shadow:0 4px 8px rgba(0,0,0,0.15)}
+  button:active{transform:translateY(0)}
+  .btn-danger{background:var(--danger)}
+  .btn-warning{background:var(--warning)}
   input[type=range]{width:100%}
-  input[type=number], input[type=text]{padding:8px;border-radius:8px;border:1px solid #ddd;width:100%}
-  .small{font-size:0.9rem;color:#556b7a}
-  .cal-points {margin-top: 12px; border-top: 1px solid #ddd; padding-top: 12px;}
-  .point {display: flex; justify-content: space-between; margin-bottom: 6px;}
+  input[type=number], input[type=text]{padding:10px;border-radius:8px;border:1px solid #ddd;width:100%;box-sizing:border-box;font-size:1rem}
+  .small{font-size:0.9rem;color:#556b7a;margin-top:8px}
+  .cal-points {margin-top: 16px; border-top: 1px solid #eee; padding-top: 16px;}
+  .point {display: flex; justify-content: space-between; margin-bottom: 8px; padding: 8px; background: rgba(0,0,0,0.02); border-radius: 6px;}
+  .cal-grid {display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px;}
+  .custom-cal {display: flex; gap: 8px; grid-column: 1 / -1;}
+  .custom-cal input {flex: 1;}
+  .action-buttons {display: grid; grid-template-columns: 1fr 1fr; gap: 12px;}
   @media(max-width:900px){.grid-3{grid-template-columns:1fr}}
+  @media(max-width:768px){.container{padding:16px} .cal-grid{grid-template-columns:1fr} .action-buttons{grid-template-columns:1fr}}
   </style>)CSS";
 
-  page += R"HTML(</head><body><div class="container"><h1>pH Tester & Calibrator</h1>)HTML";
+  page += R"HTML(</head><body><div class="container"><h1>pH Tester & Calibration</h1>)HTML";
 
   // Status row
-  page += R"HTML(<div class="grid-3" style="margin-bottom:12px">)HTML";
-  page += R"HTML(<div class="card"><p class="label">mV</p><p id="mvVal" class="value">--</p></div>)HTML";
-  page += R"HTML(<div class="card"><p class="label">pH</p><p id="phVal" class="value">--</p></div>)HTML";
-  page += R"HTML(<div class="card"><p class="label">Calibration</p><p id="calStatus" class="value">--</p></div>)HTML";
+  page += R"HTML(<div class="grid-3" style="margin-bottom:20px">)HTML";
+  page += R"HTML(<div class="card"><p class="label">Voltage</p><p id="mvVal" class="value">--</p><p class="small">millivolts</p></div>)HTML";
+  page += R"HTML(<div class="card"><p class="label">pH Value</p><p id="phVal" class="value">--</p><p class="small">pH units</p></div>)HTML";
+  page += R"HTML(<div class="card"><p class="label">Calibration</p><p id="calStatus" class="value">--</p><p class="small" id="calPointsCount">0 points</p></div>)HTML";
   page += R"HTML(</div>)HTML";
 
   // Fixed temperature display (no input)
-  page += R"HTML(<div class="card" style="margin-bottom:12px"><p class="label">Temperature (fixed)</p><p class="value">25.0 &deg;C</p></div>)HTML";
+  page += R"HTML(<div class="card" style="margin-bottom:20px"><p class="label">Temperature</p><p class="value">25.0 &deg;C</p><p class="small">Fixed reference temperature</p></div>)HTML";
 
   // Calibration panel
-  page += R"HTML(<div class="card" style="margin-bottom:12px"><p class="label">Calibration</p>)HTML";
-  page += R"HTML(<div style="display:flex;gap:8px;flex-wrap:wrap">)HTML";
-  page += R"HTML(<div style="flex:1;min-width:140px"><button onclick="startCal(7.0)">Calibrate pH 7.00</button></div>)HTML";
-  page += R"HTML(<div style="flex:1;min-width:140px"><button onclick="startCal(4.0)">Calibrate pH 4.00</button></div>)HTML";
-  page += R"HTML(<div style="flex:1;min-width:140px"><button onclick="startCal(10.0)">Calibrate pH 10.00</button></div>)HTML";
-  page += R"HTML(<div style="min-width:220px"><input id="customPH" type="number" step="0.01" min="1" max="14" placeholder="Custom pH (1-14)"><button onclick="startCalCustom()">Calibrate Custom</button></div>)HTML";
-  page += R"HTML(<div style="flex-basis:100%;height:6px"></div>)HTML";
-  page += R"HTML(<div style="flex:1"><button onclick="resetCalibration()" style="background:#F44336">Reset Calibration</button></div>)HTML";
-  page += R"HTML(<div style="flex:1"><button onclick="dumpNow()">Dump mV</button></div>)HTML";
-  page += R"HTML(</div><div id="calLog" class="small" style="margin-top:8px"></div>)HTML";
+  page += R"HTML(<div class="card" style="margin-bottom:20px"><p class="label">Calibration Points</p>)HTML";
+  page += R"HTML(<div class="cal-grid">)HTML";
+  page += R"HTML(<button onclick="startCal(7.0)">Calibrate pH 7.00</button>)HTML";
+  page += R"HTML(<button onclick="startCal(4.0)">Calibrate pH 4.00</button>)HTML";
+  page += R"HTML(<button onclick="startCal(10.0)">Calibrate pH 10.00</button>)HTML";
+  page += R"HTML(<div class="custom-cal"><input id="customPH" type="number" step="0.01" min="1" max="14" placeholder="Enter custom pH value"><button onclick="startCalCustom()">Calibrate</button></div>)HTML";
+  page += R"HTML(</div>)HTML"; // Close cal-grid
+  
+  page += R"HTML(<div class="action-buttons">)HTML";
+  page += R"HTML(<button onclick="resetCalibration()" class="btn-danger">Reset Calibration</button>)HTML";
+  page += R"HTML(<button onclick="dumpNow()" class="btn-warning">Read Raw Voltage</button>)HTML";
+  page += R"HTML(</div>)HTML"; // Close action-buttons
+  
+  page += R"HTML(<div id="calLog" class="small" style="margin-top:12px;min-height:20px;"></div>)HTML";
   
   // Calibration points display
-  page += R"HTML(<div class="cal-points"><p class="label">Current Calibration Points</p><div id="calPoints"></div></div>)HTML";
+  page += R"HTML(<div class="cal-points"><p class="label">Current Calibration Points</p><div id="calPoints"><p style="text-align:center;color:#999;">No calibration points yet</p></div></div>)HTML";
   
   page += R"HTML(</div>)HTML"; // Close card
 
@@ -262,11 +341,10 @@ String getPage() {
       if (!r.ok) throw new Error('Network error');
       const j = await r.json();
       document.getElementById('mvVal').innerText = Math.round(j.mv);
-      document.getElementById('phVal').innerText = j.ph === null ? 'UNCAL' : j.ph.toFixed(2);
-      document.getElementById('calStatus').innerText = j.calValid ? 
-        'OK (' + j.numPoints + ' points)' : 
-        'NOT CAL (' + j.numPoints + ' points)';
-        
+      document.getElementById('phVal').innerText = j.ph === null ? '--' : j.ph.toFixed(2);
+      document.getElementById('calStatus').innerText = j.calValid ? 'Calibrated' : 'Not Calibrated';
+      document.getElementById('calPointsCount').innerText = j.numPoints + ' point' + (j.numPoints !== 1 ? 's' : '');
+      
       // Update calibration points
       let pointsHtml = '';
       if (j.points && j.points.length > 0) {
@@ -274,7 +352,7 @@ String getPage() {
           pointsHtml += '<div class="point"><span>pH ' + point.pH.toFixed(2) + '</span><span>' + point.mV.toFixed(1) + ' mV</span></div>';
         });
       } else {
-        pointsHtml = '<p>No calibration points yet</p>';
+        pointsHtml = '<p style="text-align:center;color:#999;">No calibration points yet</p>';
       }
       document.getElementById('calPoints').innerHTML = pointsHtml;
     } catch(e){
@@ -284,38 +362,52 @@ String getPage() {
   }
   function appendLog(txt){ 
     const el = document.getElementById('calLog'); 
-    el.innerText = txt; 
+    el.innerHTML = txt; 
   }
   async function startCal(phRef){
-    appendLog('Stability check for pH '+phRef+' — please keep probe steady in buffer...');
+    appendLog('<span style="color:#2A5C8A;">Measuring pH ' + phRef + '... Keep probe steady in buffer</span>');
     try {
       const resp = await fetch('/cal?ph='+encodeURIComponent(phRef));
       const j = await resp.json();
       if (j.ok){
-        appendLog('Recorded: pH '+phRef+' => '+j.mv.toFixed(2)+' mV. '+(j.completed ? 'Calibration complete.' : 'Need at least 2 points.'));
+        appendLog('<span style="color:#4CAF50;">Recorded: pH '+phRef+' => '+j.mv.toFixed(2)+' mV. '+(j.completed ? 'Calibration complete!' : 'Need at least 2 points.')+'</span>');
       } else {
         if (j.error) {
-          appendLog('Error: ' + j.error);
+          appendLog('<span style="color:#F44336;">Error: ' + j.error + '</span>');
         } else {
-          appendLog('Stability failed — try again.');
+          appendLog('<span style="color:#F44336;">Measurement unstable - try again</span>');
         }
       }
       fetchStatus();
     } catch(e){
-      appendLog('Error: '+e);
+      appendLog('<span style="color:#F44336;">Error: '+e+'</span>');
     }
   }
   function startCalCustom(){
     const v = parseFloat(document.getElementById('customPH').value);
-    if (isNaN(v) || v < 1 || v > 14) { alert('Enter a valid pH between 1 and 14'); return; }
+    if (isNaN(v) || v < 1 || v > 14) { 
+      appendLog('<span style="color:#F44336;">Please enter a valid pH between 1 and 14</span>'); 
+      return; 
+    }
     startCal(v);
   }
   function resetCalibration(){
-    if (!confirm('Reset all calibration data?')) return;
-    fetch('/resetCal').then(()=>{ appendLog('Calibration reset'); fetchStatus(); });
+    if (!confirm('Are you sure you want to reset all calibration data?')) return;
+    fetch('/resetCal').then(()=>{ 
+      appendLog('<span style="color:#4CAF50;">Calibration data reset</span>'); 
+      fetchStatus(); 
+    }).catch(e => {
+      appendLog('<span style="color:#F44336;">Reset error: ' + e + '</span>');
+    });
   }
   function dumpNow(){
-    fetch('/dump').then(r=>r.json()).then(j=>{ appendLog('RAW mV: '+Math.round(j.mv)); fetchStatus(); });
+    appendLog('<span style="color:#2A5C8A;">Reading raw voltage...</span>');
+    fetch('/dump').then(r=>r.json()).then(j=>{ 
+      appendLog('<span style="color:#4CAF50;">Raw measurement: '+Math.round(j.mv)+' mV</span>'); 
+      fetchStatus(); 
+    }).catch(e => {
+      appendLog('<span style="color:#F44336;">Read error: ' + e + '</span>');
+    });
   }
   // start polling
   setInterval(fetchStatus, 1000);
@@ -475,9 +567,12 @@ void loop() {
   if (millis() - lastStatusMillis > 500) {
     lastStatusMillis = millis();
     uint32_t mv = readADCmV_avg();
-    lastMV = mv;
-    if (cal.valid) lastPH = cal.slope * (float)mv + cal.intercept;
+    float mv_f = (float)mv;
+    if (smoothedMV <= 0.0f) smoothedMV = mv_f; // init on first sample
+    smoothedMV = smoothedMV * (1.0f - SMOOTH_ALPHA) + mv_f * SMOOTH_ALPHA;
+    lastMV = (uint32_t)(smoothedMV + 0.5f);
+    if (cal.valid) lastPH = cal.slope * (float)lastMV + cal.intercept;
     else lastPH = NAN;
-    updateOLED(mv, lastPH);
+    updateOLED(lastMV, lastPH);
   }
 }
