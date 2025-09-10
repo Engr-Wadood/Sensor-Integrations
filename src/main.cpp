@@ -1,320 +1,483 @@
-/*
-  Lux-only ESP32 controller
-  - BH1750 lux sensor on I2C (default address 0x23)
-  - LED PWM on GPIO2
-  - Web UI via SoftAP (http://192.168.4.1/)
-  - Endpoints:
-     GET /            -> UI
-     GET /ledStatus   -> JSON status
-     GET /ledBrightness?value=<0-255>  -> set manual brightness (disables lux control)
-     GET /ledToggle    -> toggle LED on/off
-     GET /setLuxTarget?value=<lux>&enabled=<0|1>  -> set target & enable/disable lux control
+/* ESP8266 HW-630 pH tester + web calibration UI (temperature fixed to 25°C)
+   - SoftAP: SSID "PHTester", pass "12345678"
+   - Web UI: http://192.168.4.1/
+   - Uses U8g2 SH1106 128x64 (I2C on D1/D2)
+   - Now supports full pH range calibration (1-14)
 */
 
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <Wire.h>
-#include <WiFi.h>
-#include <WebServer.h>
+#include <U8g2lib.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
 
-// BH1750
-#define BH1750_ADDR 0x23
-
-// PWM settings
-#define LED_PIN       2       // GPIO2
-static const int PWM_CHANNEL = 0;
-static const int PWM_FREQ    = 5000; // Hz
-static const int PWM_RES     = 8;    // bits (0-255)
-
-// SoftAP credentials
-const char *AP_SSID = "LuxController";
+// ------------------ Config/constants ------------------
+#define EEPROM_SIZE 512
+const uint16_t EEPROM_SIGNATURE = 0x5048;
+const char *AP_SSID = "PHTester";
 const char *AP_PASS = "12345678";
 
-WebServer server(80);
+// ADC / sampling settings (ESP8266)
+const int ADC_MAX_READING = 1023;   // 10-bit ADC
+const float ADC_REF_VOLTAGE = 1.0f; // ADC ref ~1.0V for many boards
+const float VOLTAGE_DIVIDER_RATIO = 3.3f; // if board divides 0-3.3V -> 0-1.0V
+const int PH_SENSOR_PIN = A0;
+const int SAMPLE_COUNT = 40;
+const int SAMPLE_DELAY_MS = 2;
+const int DROP_EXTREME = 5;
+const int STABLE_ROUNDS = 8;
+const uint32_t STABLE_DELAY_MS = 500;
+const float STABLE_THRESHOLD_MV = 3.0f; // p2p threshold for stability
 
-// Conversion for PPFD estimate (user had 0.0187)
-const float CONVERSION_FACTOR = 0.0187;
-static const float margin = 1000.0; // keep from original code
+// OLED (SH1106 128x64) on I2C (D1=D2 pins)
+U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
 
-// Globals
-volatile int duty = 20; // 0-255
-bool ledState = true;   // true = ON
-bool luxEnabled = false;
-float luxTarget = 1000.0; // default target lux
-float latestLux = 0.0;
-float latestPPFD = 0.0;
-bool bh1750Initialized = false;
+// Web server
+ESP8266WebServer server(80);
 
-// timers
-unsigned long lastLuxRead = 0;
-const unsigned long LUX_READ_INTERVAL = 800; // ms
+// ------------------ Calibration struct ------------------
+struct CalPoint {
+  float pH;
+  float mV;
+};
 
-// Forward
-bool setupBH1750();
-bool readBH1750(float &outLux);
-void startPWM();
-void applyDuty(int d);
-String buildPage();
-String jsonStatus();
+struct Cal {
+  uint16_t sig = 0;
+  bool valid = false;
+  uint8_t numPoints = 0;
+  CalPoint points[5]; // Store up to 5 calibration points
+  float slope = 0.0f;
+  float intercept = 0.0f;
+};
+Cal cal;
 
-void setup() {
-  Serial.begin(115200);
-  delay(100);
+// runtime values
+// FIXED TEMPERATURE
+const float FIXED_TEMPERATURE_C = 25.0f;
 
-  Serial.println("\n=== Lux-only ESP32 Controller ===");
+uint32_t lastMV = 0;
+float lastPH = NAN;
 
-  // I2C
-  Wire.begin(21, 22);
-  Wire.setClock(100000);
-
-  // PWM init
-  startPWM();
-  applyDuty(duty);
-  Serial.printf("Starting PWM, duty=%d\n", duty);
-
-  // Try initialize BH1750
-  if (!setupBH1750()) {
-    Serial.println("BH1750 init failed (will retry during operation).");
-  } else {
-    Serial.println("BH1750 initialized.");
-  }
-
-  // Start SoftAP
-  WiFi.softAP(AP_SSID, AP_PASS);
-  IPAddress ip = WiFi.softAPIP();
-  Serial.printf("AP started. Connect to SSID '%s' (pass '%s') and open http://%s/\n", AP_SSID, AP_PASS, ip.toString().c_str());
-
-  // Web routes
-  server.on("/", HTTP_GET, [](){ server.send(200, "text/html", buildPage()); });
-  server.on("/ledStatus", HTTP_GET, []() {
-    server.send(200, "application/json", jsonStatus());
-  });
-  server.on("/ledBrightness", HTTP_GET, []() {
-    if (server.hasArg("value")) {
-      String v = server.arg("value");
-      int val = constrain(v.toInt(), 0, 255);
-      duty = val;
-      // manual adjustment disables lux control
-      luxEnabled = false;
-      applyDuty(duty);
-      Serial.printf("Manual brightness set: %d\n", duty);
-    }
-    server.send(200, "text/plain", "OK");
-  });
-  server.on("/ledToggle", HTTP_GET, []() {
-    ledState = !ledState;
-    applyDuty(ledState ? duty : 0);
-    Serial.printf("LED toggled, now %s\n", ledState ? "ON" : "OFF");
-    server.send(200, "text/plain", "OK");
-  });
-  server.on("/setLuxTarget", HTTP_GET, []() {
-    if (server.hasArg("value")) {
-      luxTarget = server.arg("value").toFloat();
-    }
-    if (server.hasArg("enabled")) {
-      luxEnabled = (server.arg("enabled").toInt() != 0);
-    }
-    Serial.printf("Set lux target %.1f, enabled=%d\n", luxTarget, luxEnabled ? 1 : 0);
-    server.send(200, "text/plain", "OK");
-  });
-
-  server.begin();
-  Serial.println("HTTP server started.");
+// ------------------ EEPROM helpers ------------------
+void saveCal() {
+  cal.sig = EEPROM_SIGNATURE;
+  EEPROM.put(0, cal);
+  EEPROM.commit();
 }
 
+void loadCal() {
+  Cal tmp;
+  EEPROM.get(0, tmp);
+  if (tmp.sig == EEPROM_SIGNATURE) {
+    cal = tmp;
+  } else {
+    cal = Cal();
+  }
+}
+
+void resetCal() {
+  cal = Cal();
+  saveCal();
+}
+
+// ------------------ ADC read & stability ------------------
+uint32_t readADCmV_avg() {
+  static uint16_t samples[SAMPLE_COUNT];
+  for (int i = 0; i < SAMPLE_COUNT; ++i) {
+    samples[i] = analogRead(PH_SENSOR_PIN);
+    delay(SAMPLE_DELAY_MS);
+  }
+
+  // sort (simple O(n^2) ok for small N)
+  for (int i = 0; i < SAMPLE_COUNT - 1; ++i) {
+    for (int j = i + 1; j < SAMPLE_COUNT; ++j) {
+      if (samples[j] < samples[i]) {
+        uint16_t t = samples[i];
+        samples[i] = samples[j];
+        samples[j] = t;
+      }
+    }
+  }
+
+  // average middle values, drop extremes
+  uint32_t sum = 0;
+  int validCount = SAMPLE_COUNT - 2 * DROP_EXTREME;
+  for (int i = DROP_EXTREME; i < SAMPLE_COUNT - DROP_EXTREME; ++i) {
+    sum += samples[i];
+  }
+  float avg_raw = (float)sum / validCount;
+
+  // ADC -> voltage at ADC pin
+  float adcVoltage = (avg_raw / ADC_MAX_READING) * ADC_REF_VOLTAGE;
+
+  // compensate voltage divider to get probe voltage
+  float probeVoltage = adcVoltage * VOLTAGE_DIVIDER_RATIO;
+
+  // return mV
+  return (uint32_t)(probeVoltage * 1000.0f + 0.5f);
+}
+
+// blocking stability measurement used by /cal endpoint
+// returns avg mV if stable, or 0 on failure
+float waitForStableMeasurement() {
+  float readings[STABLE_ROUNDS];
+  for (int r = 0; r < STABLE_ROUNDS; ++r) {
+    readings[r] = (float)readADCmV_avg();
+    delay(STABLE_DELAY_MS);
+  }
+  float mn = readings[0], mx = readings[0], sum = 0;
+  for (int r = 0; r < STABLE_ROUNDS; ++r) {
+    if (readings[r] < mn) mn = readings[r];
+    if (readings[r] > mx) mx = readings[r];
+    sum += readings[r];
+  }
+  float p2p = mx - mn;
+  float avg = sum / STABLE_ROUNDS;
+  if (p2p <= STABLE_THRESHOLD_MV) return avg;
+  return 0.0f;
+}
+
+// Compute calibration using linear regression
+void computeCalibration() {
+  if (cal.numPoints < 2) {
+    cal.valid = false;
+    cal.slope = NAN;
+    cal.intercept = NAN;
+    return;
+  }
+  
+  // Calculate linear regression (pH = slope * mV + intercept)
+  float sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
+  for (int i = 0; i < cal.numPoints; i++) {
+    sumX += cal.points[i].mV;
+    sumY += cal.points[i].pH;
+    sumXY += cal.points[i].mV * cal.points[i].pH;
+    sumX2 += cal.points[i].mV * cal.points[i].mV;
+  }
+  
+  float n = cal.numPoints;
+  float denominator = (n * sumX2 - sumX * sumX);
+  
+  if (fabs(denominator) < 1e-10) {
+    cal.valid = false;
+    cal.slope = NAN;
+    cal.intercept = NAN;
+    return;
+  }
+  
+  cal.slope = (n * sumXY - sumX * sumY) / denominator;
+  cal.intercept = (sumY - cal.slope * sumX) / n;
+  cal.valid = true;
+}
+
+// ------------------ OLED display ------------------
+void updateOLED(uint32_t mv, float pHval) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_ncenB12_tr);
+  char buf[32];
+
+  snprintf(buf, sizeof(buf), "mV: %u", (uint32_t)mv);
+  u8g2.drawStr(2, 18, buf);
+
+  if (isnan(pHval)) {
+    u8g2.drawStr(2, 40, "pH: UNCAL");
+  } else {
+    snprintf(buf, sizeof(buf), "pH: %.2f", pHval);
+    u8g2.drawStr(2, 40, buf);
+  }
+
+  // show fixed temperature
+  char tbuf[32];
+  snprintf(tbuf, sizeof(tbuf), "T: %.1f C", FIXED_TEMPERATURE_C);
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr(2, 60, tbuf);
+
+  // Show number of calibration points
+  snprintf(buf, sizeof(buf), "Cal: %d/5", cal.numPoints);
+  u8g2.drawStr(80, 60, buf);
+
+  u8g2.sendBuffer();
+}
+
+// ------------------ Web UI ------------------
+String getPage() {
+  String page;
+  page.reserve(9000);
+  page += R"HTML(<!doctype html><html lang="en"><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>pH Tester</title>)HTML";
+
+  // CSS (compact)
+  page += R"CSS(<style>
+  :root{--primary:#2A5C8A;--light:#F8F9FA;--dark:#2D3748}
+  body{font-family:Segoe UI,Arial,Helvetica,sans-serif;margin:18px;background:linear-gradient(135deg,#eaf6fb 0%,#f7f9fb 100%);color:var(--dark)}
+  .container{max-width:980px;margin:0 auto;background:#fff;padding:18px;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,0.06)}
+  h1{text-align:center;color:var(--primary);margin-top:0}
+  .grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  .card{background:var(--light);padding:12px;border-radius:10px}
+  .label{font-weight:700;color:#556b7a;margin:0 0 6px 0}
+  .value{font-weight:800;font-size:1.6rem;color:var(--dark)}
+  button{background:var(--primary);color:#fff;border:0;padding:10px 12px;border-radius:8px;cursor:pointer;font-weight:700}
+  input[type=range]{width:100%}
+  input[type=number], input[type=text]{padding:8px;border-radius:8px;border:1px solid #ddd;width:100%}
+  .small{font-size:0.9rem;color:#556b7a}
+  .cal-points {margin-top: 12px; border-top: 1px solid #ddd; padding-top: 12px;}
+  .point {display: flex; justify-content: space-between; margin-bottom: 6px;}
+  @media(max-width:900px){.grid-3{grid-template-columns:1fr}}
+  </style>)CSS";
+
+  page += R"HTML(</head><body><div class="container"><h1>pH Tester & Calibrator</h1>)HTML";
+
+  // Status row
+  page += R"HTML(<div class="grid-3" style="margin-bottom:12px">)HTML";
+  page += R"HTML(<div class="card"><p class="label">mV</p><p id="mvVal" class="value">--</p></div>)HTML";
+  page += R"HTML(<div class="card"><p class="label">pH</p><p id="phVal" class="value">--</p></div>)HTML";
+  page += R"HTML(<div class="card"><p class="label">Calibration</p><p id="calStatus" class="value">--</p></div>)HTML";
+  page += R"HTML(</div>)HTML";
+
+  // Fixed temperature display (no input)
+  page += R"HTML(<div class="card" style="margin-bottom:12px"><p class="label">Temperature (fixed)</p><p class="value">25.0 &deg;C</p></div>)HTML";
+
+  // Calibration panel
+  page += R"HTML(<div class="card" style="margin-bottom:12px"><p class="label">Calibration</p>)HTML";
+  page += R"HTML(<div style="display:flex;gap:8px;flex-wrap:wrap">)HTML";
+  page += R"HTML(<div style="flex:1;min-width:140px"><button onclick="startCal(7.0)">Calibrate pH 7.00</button></div>)HTML";
+  page += R"HTML(<div style="flex:1;min-width:140px"><button onclick="startCal(4.0)">Calibrate pH 4.00</button></div>)HTML";
+  page += R"HTML(<div style="flex:1;min-width:140px"><button onclick="startCal(10.0)">Calibrate pH 10.00</button></div>)HTML";
+  page += R"HTML(<div style="min-width:220px"><input id="customPH" type="number" step="0.01" min="1" max="14" placeholder="Custom pH (1-14)"><button onclick="startCalCustom()">Calibrate Custom</button></div>)HTML";
+  page += R"HTML(<div style="flex-basis:100%;height:6px"></div>)HTML";
+  page += R"HTML(<div style="flex:1"><button onclick="resetCalibration()" style="background:#F44336">Reset Calibration</button></div>)HTML";
+  page += R"HTML(<div style="flex:1"><button onclick="dumpNow()">Dump mV</button></div>)HTML";
+  page += R"HTML(</div><div id="calLog" class="small" style="margin-top:8px"></div>)HTML";
+  
+  // Calibration points display
+  page += R"HTML(<div class="cal-points"><p class="label">Current Calibration Points</p><div id="calPoints"></div></div>)HTML";
+  
+  page += R"HTML(</div>)HTML"; // Close card
+
+  // Footer / script
+  page += R"HTML(<script>
+  async function fetchStatus(){
+    try {
+      const r = await fetch('/status');
+      if (!r.ok) throw new Error('Network error');
+      const j = await r.json();
+      document.getElementById('mvVal').innerText = Math.round(j.mv);
+      document.getElementById('phVal').innerText = j.ph === null ? 'UNCAL' : j.ph.toFixed(2);
+      document.getElementById('calStatus').innerText = j.calValid ? 
+        'OK (' + j.numPoints + ' points)' : 
+        'NOT CAL (' + j.numPoints + ' points)';
+        
+      // Update calibration points
+      let pointsHtml = '';
+      if (j.points && j.points.length > 0) {
+        j.points.forEach(point => {
+          pointsHtml += '<div class="point"><span>pH ' + point.pH.toFixed(2) + '</span><span>' + point.mV.toFixed(1) + ' mV</span></div>';
+        });
+      } else {
+        pointsHtml = '<p>No calibration points yet</p>';
+      }
+      document.getElementById('calPoints').innerHTML = pointsHtml;
+    } catch(e){
+      console.error('Fetch error:', e);
+      document.getElementById('phVal').innerText = 'Error';
+    }
+  }
+  function appendLog(txt){ 
+    const el = document.getElementById('calLog'); 
+    el.innerText = txt; 
+  }
+  async function startCal(phRef){
+    appendLog('Stability check for pH '+phRef+' — please keep probe steady in buffer...');
+    try {
+      const resp = await fetch('/cal?ph='+encodeURIComponent(phRef));
+      const j = await resp.json();
+      if (j.ok){
+        appendLog('Recorded: pH '+phRef+' => '+j.mv.toFixed(2)+' mV. '+(j.completed ? 'Calibration complete.' : 'Need at least 2 points.'));
+      } else {
+        if (j.error) {
+          appendLog('Error: ' + j.error);
+        } else {
+          appendLog('Stability failed — try again.');
+        }
+      }
+      fetchStatus();
+    } catch(e){
+      appendLog('Error: '+e);
+    }
+  }
+  function startCalCustom(){
+    const v = parseFloat(document.getElementById('customPH').value);
+    if (isNaN(v) || v < 1 || v > 14) { alert('Enter a valid pH between 1 and 14'); return; }
+    startCal(v);
+  }
+  function resetCalibration(){
+    if (!confirm('Reset all calibration data?')) return;
+    fetch('/resetCal').then(()=>{ appendLog('Calibration reset'); fetchStatus(); });
+  }
+  function dumpNow(){
+    fetch('/dump').then(r=>r.json()).then(j=>{ appendLog('RAW mV: '+Math.round(j.mv)); fetchStatus(); });
+  }
+  // start polling
+  setInterval(fetchStatus, 1000);
+  window.onload = fetchStatus;
+  </script>)HTML";
+
+  page += R"HTML(</div></body></html>)HTML";
+  return page;
+}
+
+// ------------------ HTTP handlers ------------------
+void handleRoot() { server.send(200, "text/html", getPage()); }
+
+void handleStatus() {
+  String j = "{";
+  j += "\"mv\":" + String(lastMV) + ",";
+  j += "\"ph\":" + (isnan(lastPH) ? "null" : String(lastPH, 2)) + ",";
+  j += "\"calValid\":" + String(cal.valid ? "true" : "false") + ",";
+  j += "\"numPoints\":" + String(cal.numPoints) + ",";
+  
+  // Add calibration points array
+  j += "\"points\":[";
+  for (int i = 0; i < cal.numPoints; i++) {
+    if (i > 0) j += ",";
+    j += "{\"pH\":" + String(cal.points[i].pH, 2) + ",\"mV\":" + String(cal.points[i].mV, 1) + "}";
+  }
+  j += "],";
+  
+  // Handle NaN values for slope and intercept
+  if (isnan(cal.slope)) {
+    j += "\"slope\":null,";
+  } else {
+    j += "\"slope\":" + String(cal.slope, 6) + ",";
+  }
+  
+  if (isnan(cal.intercept)) {
+    j += "\"intercept\":null,";
+  } else {
+    j += "\"intercept\":" + String(cal.intercept, 6) + ",";
+  }
+  
+  j += "\"temp\":" + String(FIXED_TEMPERATURE_C, 1);
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleDump() {
+  uint32_t mv = readADCmV_avg();
+  String j = "{ \"mv\":" + String(mv) + " }";
+  server.send(200, "application/json", j);
+}
+
+// /cal?ph=7.0  : perform stability check and record a calibration point
+void handleCal() {
+  if (!server.hasArg("ph")) {
+    server.send(400, "text/plain", "Missing ph param");
+    return;
+  }
+  float refpH = server.arg("ph").toFloat();
+  if (!(refpH >= 1.0f && refpH <= 14.0f)) {
+    server.send(400, "text/plain", "Invalid ph value. Must be between 1 and 14");
+    return;
+  }
+
+  // Check if we already have this pH point
+  for (int i = 0; i < cal.numPoints; i++) {
+    if (fabs(cal.points[i].pH - refpH) < 0.1f) {
+      String j = "{ \"ok\": false, \"error\": \"pH value too close to existing calibration point\" }";
+      server.send(200, "application/json", j);
+      return;
+    }
+  }
+
+  // Check if we have space for more points
+  if (cal.numPoints >= 5) {
+    String j = "{ \"ok\": false, \"error\": \"Maximum of 5 calibration points reached\" }";
+    server.send(200, "application/json", j);
+    return;
+  }
+
+  // Perform blocking stable measurement (this will take STABLE_ROUNDS * STABLE_DELAY_MS + sampling)
+  float measured = waitForStableMeasurement();
+  if (measured <= 0.0f) {
+    // failed stability
+    String j = "{ \"ok\": false, \"error\": \"Measurement not stable\" }";
+    server.send(200, "application/json", j);
+    return;
+  }
+
+  // Add the new calibration point
+  cal.points[cal.numPoints].pH = refpH;
+  cal.points[cal.numPoints].mV = measured;
+  cal.numPoints++;
+  
+  // If we have at least 2 points, compute the calibration
+  if (cal.numPoints >= 2) {
+    computeCalibration();
+  } else {
+    cal.valid = false;
+    cal.slope = NAN;
+    cal.intercept = NAN;
+  }
+
+  saveCal();
+
+  // respond with result
+  String j = "{";
+  j += "\"ok\": true,";
+  j += "\"mv\": " + String(measured, 2) + ",";
+  j += "\"completed\": " + String(cal.valid ? "true" : "false");
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleResetCal() {
+  resetCal();
+  server.send(200, "text/plain", "OK");
+}
+
+// ------------------ setup & loop ------------------
+void setup() {
+  Serial.begin(115200);
+
+  // init EEPROM and calibration
+  EEPROM.begin(EEPROM_SIZE);
+  loadCal();
+
+  // i2c and OLED
+  Wire.begin(D1, D2);
+  u8g2.begin();
+
+  // startup oled message
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_ncenB10_tr);
+  u8g2.drawStr(2, 20, "pH Tester");
+  u8g2.drawStr(2, 40, "Starting...");
+  u8g2.sendBuffer();
+
+  // SoftAP
+  WiFi.softAP(AP_SSID, AP_PASS);
+  delay(200);
+
+  // start server
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.on("/dump", handleDump);
+  server.on("/cal", handleCal);
+  server.on("/resetCal", handleResetCal);
+  server.begin();
+}
+
+unsigned long lastStatusMillis = 0;
 void loop() {
   server.handleClient();
 
-  // Attempt BH1750 reinit if not initialized
-  if (!bh1750Initialized) {
-    if (millis() - lastLuxRead > 5000) { // try occasionally
-      if (setupBH1750()) {
-        bh1750Initialized = true;
-      }
-      lastLuxRead = millis();
-    }
+  // update measured values twice per second
+  if (millis() - lastStatusMillis > 500) {
+    lastStatusMillis = millis();
+    uint32_t mv = readADCmV_avg();
+    lastMV = mv;
+    if (cal.valid) lastPH = cal.slope * (float)mv + cal.intercept;
+    else lastPH = NAN;
+    updateOLED(mv, lastPH);
   }
-
-  // periodic lux read
-  if (millis() - lastLuxRead >= LUX_READ_INTERVAL) {
-    lastLuxRead = millis();
-    float luxVal = 0;
-    if (bh1750Initialized && readBH1750(luxVal)) {
-      latestLux = luxVal;
-      latestPPFD = luxTarget * CONVERSION_FACTOR; // keep same style as original
-      // Auto-tune PWM if lux control enabled and LED is ON
-      if (luxEnabled && ledState) {
-        static unsigned long lastAdjust = 0;
-        const unsigned long fastInterval = 20;  // ms
-        const unsigned long slowInterval = 50;  // ms
-
-        unsigned long now = millis();
-        float target = luxTarget;
-        int delta = 0;
-        unsigned long interval;
-
-        if (luxVal < target - margin) {
-          delta = +1;
-          interval = fastInterval;
-        } else if (luxVal > target + margin) {
-          delta = -1;
-          interval = fastInterval;
-        } else if (luxVal < target) {
-          delta = +1;
-          interval = slowInterval;
-        } else {
-          delta = -1;
-          interval = slowInterval;
-        }
-
-        if (now - lastAdjust >= interval) {
-          int newDuty = constrain(duty + delta, 0, 255);
-          if (newDuty != duty) {
-            duty = newDuty;
-            applyDuty(duty);
-            Serial.printf("Auto duty adjust -> %d (Lux %.1f, target %.1f)\n", duty, luxVal, target);
-          }
-          lastAdjust = now;
-        }
-      }
-    } else {
-      // read failed: mark not initialized and will retry init in background
-      bh1750Initialized = false;
-      Serial.println("BH1750 read failed; will retry init.");
-    }
-  }
-
-  // small yield
-  delay(10);
-}
-
-
-// ---------- Functions ----------
-
-void startPWM() {
-  ledcSetup(PWM_CHANNEL, PWM_FREQ, PWM_RES);
-  ledcAttachPin(LED_PIN, PWM_CHANNEL);
-}
-
-void applyDuty(int d) {
-  if (!ledState) {
-    ledcWrite(PWM_CHANNEL, 0);
-  } else {
-    ledcWrite(PWM_CHANNEL, d);
-  }
-}
-
-// BH1750 init: power on + reset
-bool setupBH1750() {
-  Wire.beginTransmission(BH1750_ADDR);
-  Wire.write(0x01); // POWER ON
-  uint8_t err = Wire.endTransmission();
-  if (err != 0) {
-    Serial.printf("BH1750 init I2C ack error: %u\n", err);
-    return false;
-  }
-  // optional reset
-  Wire.beginTransmission(BH1750_ADDR);
-  Wire.write(0x07);
-  Wire.endTransmission();
-  bh1750Initialized = true;
-  return true;
-}
-
-// one-shot high-res read (0x10) -> returns lux in outLux
-bool readBH1750(float &outLux) {
-  Wire.beginTransmission(BH1750_ADDR);
-  Wire.write(0x10); // High-resolution one-shot
-  uint8_t err = Wire.endTransmission();
-  if (err != 0) {
-    Serial.printf("BH1750 cmd write err: %u\n", err);
-    return false;
-  }
-  delay(180); // datasheet ~120ms; add margin
-  int available = Wire.requestFrom(BH1750_ADDR, (uint8_t)2);
-  if (available != 2) {
-    Serial.printf("BH1750 read bytes mismatch: %d\n", available);
-    return false;
-  }
-  uint16_t raw = (uint16_t(Wire.read()) << 8) | uint16_t(Wire.read());
-  outLux = raw / 1.2F;
-  return true;
-}
-
-// Build minimal page with slider, checkbox, live lux + ppfd
-String buildPage() {
-  String html;
-  html.reserve(6000);
-  html += "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'/><title>Lux Controller</title>";
-  html += "<style>"
-          "body{font-family:Arial,Helvetica,sans-serif;margin:18px;background:#f4fbff;color:#16324a}"
-          ".card{background:#fff;padding:16px;border-radius:10px;box-shadow:0 8px 20px rgba(0,0,0,0.06);max-width:900px;margin:10px auto}"
-          "h1{color:#2A5C8A;text-align:center}"
-          ".row{display:flex;gap:12px;flex-wrap:wrap}"
-          ".col{flex:1;min-width:220px}"
-          ".status{font-size:1.2rem;font-weight:700;color:#243b52}"
-          "label{display:flex;align-items:center;gap:8px;font-weight:600}"
-          "input[type=range]{width:100%}"
-          "button{padding:10px;border-radius:8px;border:0;background:#2A5C8A;color:#fff;font-weight:700;cursor:pointer}"
-          ".small{font-size:0.9rem;color:#556b7a}"
-          "</style></head><body>";
-  html += "<div class='card'><h1>Lux Controller</h1>";
-  html += "<div class='row'>";
-  html += "<div class='col'><p class='small'>LED State</p><p id='ledState' class='status'>--</p></div>";
-  html += "<div class='col'><p class='small'>Brightness</p><p id='ledBrightness' class='status'>--%</p></div>";
-  html += "<div class='col'><p class='small'>Current Lux</p><p id='luxValue' class='status'>--</p></div>";
-  html += "</div><hr/>";
-  html += "<div class='card' style='box-shadow:none;margin:8px 0;padding:12px'>";
-  html += "<label><input type='checkbox' id='luxCheckbox' onchange='toggleLuxControl()'/> Enable Lux Control</label>";
-  html += "<div style='margin-top:8px;display:flex;gap:8px;align-items:center'>";
-  html += "<input id='luxTargetInput' type='number' placeholder='Target Lux' style='flex:1;padding:8px;border-radius:6px;border:1px solid #ddd' />";
-  html += "<button onclick='setLuxTarget()'>Set Target</button></div>";
-  html += "</div>";
-  html += "<div class='card' style='box-shadow:none;margin:8px 0;padding:12px'>";
-  html += "<p class='small'>Manual Brightness</p>";
-  html += "<input id='brightnessSlider' type='range' min='0' max='100' value='0' oninput='setBrightness()' />";
-  html += "<div style='display:flex;justify-content:space-between;margin-top:8px'><span>0%</span><span>50%</span><span>100%</span></div>";
-  html += "<div style='margin-top:10px'><button onclick='toggleLED()'>Toggle LED</button></div>";
-  html += "</div>";
-  html += "</div>";
-  html += "<script>"
-          "let ignorePollUntil=0; let isAdjusting=false;"
-          "document.getElementById('brightnessSlider').addEventListener('mousedown',()=>isAdjusting=true);"
-          "document.getElementById('brightnessSlider').addEventListener('mouseup',()=>isAdjusting=false);"
-          "function fetchLEDStatus(){fetch('/ledStatus').then(r=>r.json()).then(data=>{"
-          "document.getElementById('ledState').innerText = data.ledState ? 'ON' : 'OFF';"
-          "const p = Math.round((data.ledBrightness/2.55));"
-          "document.getElementById('ledBrightness').innerText = p + '%';"
-          "if(!isAdjusting) document.getElementById('brightnessSlider').value = p;"
-          "document.getElementById('luxValue').innerText = Math.round(data.lux||0);"
-          "document.getElementById('luxCheckbox').checked = !!data.luxEnabled;"
-          "document.getElementById('luxTargetInput').value = data.luxTarget||0;"
-          "}).catch(e=>{});}"
-          "function setBrightness(){const s=document.getElementById('brightnessSlider');const pct=s.value;document.getElementById('ledBrightness').innerText = pct+'%';ignorePollUntil=Date.now()+600;"
-          "clearTimeout(window._brTimer);window._brTimer=setTimeout(()=>{const val=Math.round((pct/100)*255);fetch('/ledBrightness?value='+val);},250)}"
-          "function toggleLED(){fetch('/ledToggle').then(()=>fetchLEDStatus());}"
-          "function toggleLuxControl(){const checked=document.getElementById('luxCheckbox').checked;const val=document.getElementById('luxTargetInput').value||0;fetch('/setLuxTarget?value='+encodeURIComponent(val)+'&enabled='+(checked?1:0)).then(()=>fetchLEDStatus());}"
-          "function setLuxTarget(){const v=document.getElementById('luxTargetInput').value||0;fetch('/setLuxTarget?value='+encodeURIComponent(v)+'&enabled=1').then(()=>{document.getElementById('luxCheckbox').checked=true;fetchLEDStatus();});}"
-          "setInterval(()=>{if(Date.now()>ignorePollUntil) fetchLEDStatus();},1000);window.onload=fetchLEDStatus;"
-          "</script>";
-  html += "</body></html>";
-  return html;
-}
-
-String jsonStatus() {
-  // Build a small JSON string
-  String s = "{";
-  s += "\"ledState\":";
-  s += (ledState ? "true" : "false");
-  s += ",\"ledBrightness\":";
-  s += String(duty);
-  s += ",\"lux\":";
-  s += String(latestLux, 1);
-  s += ",\"luxTarget\":";
-  s += String(luxTarget, 1);
-  s += ",\"luxEnabled\":";
-  s += (luxEnabled ? "true" : "false");
-  s += ",\"ppfd\":";
-  s += String(latestPPFD, 2);
-  s += "}";
-  return s;
 }
