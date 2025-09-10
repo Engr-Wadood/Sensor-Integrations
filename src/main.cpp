@@ -1,584 +1,320 @@
-// ESP32 SD + WebServer: search Data_Log.csv by Date+Time
-// - Put Data_Log.csv at root of SD
-// - Edit WIFI_SSID / WIFI_PASS and CS_PIN to match your hardware
+/*
+  Lux-only ESP32 controller
+  - BH1750 lux sensor on I2C (default address 0x23)
+  - LED PWM on GPIO2
+  - Web UI via SoftAP (http://192.168.4.1/)
+  - Endpoints:
+     GET /            -> UI
+     GET /ledStatus   -> JSON status
+     GET /ledBrightness?value=<0-255>  -> set manual brightness (disables lux control)
+     GET /ledToggle    -> toggle LED on/off
+     GET /setLuxTarget?value=<lux>&enabled=<0|1>  -> set target & enable/disable lux control
+*/
 
+#include <Arduino.h>
+#include <Wire.h>
 #include <WiFi.h>
 #include <WebServer.h>
-#include <SPI.h>
-#include <SD.h>
-#include <vector>
-#include <ctype.h>
 
-const char* WIFI_SSID = "SOGTech";
-const char* WIFI_PASS = "D5hWk9Nc$QaLp";
+// BH1750
+#define BH1750_ADDR 0x23
 
-const int CS_PIN = 5;                // change to your SD module CS pin
-const char *FILENAME = "/Data_Log.csv";
+// PWM settings
+#define LED_PIN       2       // GPIO2
+static const int PWM_CHANNEL = 0;
+static const int PWM_FREQ    = 5000; // Hz
+static const int PWM_RES     = 8;    // bits (0-255)
+
+// SoftAP credentials
+const char *AP_SSID = "LuxController";
+const char *AP_PASS = "12345678";
 
 WebServer server(80);
 
-struct LogEntry {
-  String date;
-  String time;
-  String ledState;
-  String mode;
-  float temperature_C;
-  String luxControl;
-  int targetLux;
-  int approxPPFD;
-  String errorMargin;
-  float phValue;
-  float phVoltage;
-};
+// Conversion for PPFD estimate (user had 0.0187)
+const float CONVERSION_FACTOR = 0.0187;
+static const float margin = 1000.0; // keep from original code
 
-// ---------------- file parsing utilities (same robust parser) ----------------
-String readLine(File &f) {
-  String line = "";
-  while (f.available()) {
-    char c = (char)f.read();
-    if (c == '\n') break;
-    if (c == '\r') continue;
-    line += c;
-  }
-  return line;
-}
+// Globals
+volatile int duty = 20; // 0-255
+bool ledState = true;   // true = ON
+bool luxEnabled = false;
+float luxTarget = 1000.0; // default target lux
+float latestLux = 0.0;
+float latestPPFD = 0.0;
+bool bh1750Initialized = false;
 
-String trimStr(const String &s) {
-  int start = 0;
-  int end = s.length() - 1;
-  while (start <= end && isspace((unsigned char)s[start])) start++;
-  while (end >= start && isspace((unsigned char)s[end])) end--;
-  if (start == 0 && end == s.length() - 1) return s;
-  return s.substring(start, end + 1);
-}
+// timers
+unsigned long lastLuxRead = 0;
+const unsigned long LUX_READ_INTERVAL = 800; // ms
 
-String removeUTF8BOM(const String &s) {
-  if (s.length() >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) {
-    return s.substring(3);
-  }
-  if (s.startsWith("\xEF\xBB\xBF")) return s.substring(3);
-  return s;
-}
-
-void splitLine(const String &line, std::vector<String> &outTokens) {
-  outTokens.clear();
-  int len = line.length();
-  String cur = "";
-  bool inQuotes = false;
-  
-  for (int i = 0; i < len; ++i) {
-    char c = line[i];
-    if (c == '"') {
-      inQuotes = !inQuotes;
-    } else if ((c == ',' || c == '\t') && !inQuotes) {
-      outTokens.push_back(trimStr(cur));
-      cur = "";
-    } else {
-      cur += c;
-    }
-  }
-  outTokens.push_back(trimStr(cur)); // final token
-}
-
-// ---------------- validation helpers ----------------
-bool isLeapYear(int y) {
-  return ( (y % 4 == 0) && (y % 100 != 0 || y % 400 == 0) );
-}
-
-int daysInMonth(int month, int year) {
-  if (month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12) return 31;
-  if (month == 4 || month == 6 || month == 9 || month == 11) return 30;
-  // feb
-  return isLeapYear(year) ? 29 : 28;
-}
-
-bool isValidDate(const String &date) {
-  // Expect DD/MM/YYYY
-  if (date.length() != 10) return false;
-  if (date[2] != '/' || date[5] != '/') return false;
-  int day = date.substring(0,2).toInt();
-  int month = date.substring(3,5).toInt();
-  int year = date.substring(6,10).toInt();
-  if (day < 1 || month < 1 || month > 12) return false;
-  // limit year to a reasonable range; adjust if you have older logs
-  if (year < 2000 || year > 2035) return false;
-  int dim = daysInMonth(month, year);
-  if (day > dim) return false;
-  return true;
-}
-
-bool isValidTime(const String &time) {
-  // Expect HH:MM:SS
-  if (time.length() != 8) return false;
-  if (time[2] != ':' || time[5] != ':') return false;
-  int hh = time.substring(0,2).toInt();
-  int mm = time.substring(3,5).toInt();
-  int ss = time.substring(6,8).toInt();
-  if (hh < 0 || hh > 23) return false;
-  if (mm < 0 || mm > 59) return false;
-  if (ss < 0 || ss > 59) return false;
-  return true;
-}
-
-bool isValidPhValue(float phValue) {
-  // Enforce 1.0 <= pH <= 14.0 as requested (skip junk)
-  return phValue >= 1.0 && phValue <= 14.0;
-}
-
-// ---------------- parsing (with validation) ----------------
-bool parseRow(const String &line, LogEntry &out) {
-  if (line.length() == 0) return false;
-  std::vector<String> tok;
-  splitLine(line, tok);
-  if ((int)tok.size() < 11) {
-    return false;
-  }
-  // assign raw
-  out.date = tok[0];
-  out.time = tok[1];
-  out.ledState = tok[2];
-  out.mode = tok[3];
-  out.temperature_C = tok[4].toFloat();
-  out.luxControl = tok[5];
-  out.targetLux = tok[6].toInt();
-  out.approxPPFD = tok[7].toInt();
-  out.errorMargin = tok[8];
-  out.phValue = tok[9].toFloat();
-  out.phVoltage = tok[10].toFloat();
-
-  // validate critical fields and skip junk rows
-  if (!isValidDate(out.date)) return false;
-  if (!isValidTime(out.time)) return false;
-  if (!isValidPhValue(out.phValue)) return false;
-
-  return true;
-}
-
-// ---------------- search function ----------------
-// Opens file, skips header (handles BOM), searches for first row where date==qDate and time==qTime
-bool findRowByDateTime(const String &qDate, const String &qTime, LogEntry &result) {
-  if (!SD.exists(FILENAME)) return false;
-  File f = SD.open(FILENAME, FILE_READ);
-  if (!f) return false;
-
-  // read header once and remove BOM if present
-  String header = readLine(f);
-  header = removeUTF8BOM(header);
-
-  while (f.available()) {
-    String raw = readLine(f);
-    if (raw.length() == 0) continue;
-    LogEntry row;
-    if (!parseRow(raw, row)) continue; // skip malformed or junk lines
-    if (row.date == qDate && row.time == qTime) {
-      result = row;
-      f.close();
-      return true;
-    }
-  }
-  f.close();
-  return false;
-}
-
-// ---------------- HTTP handlers ----------------
-
-const char index_html[] PROGMEM = R"rawliteral(
-<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8"/>
-  <title>SD Log — Search by Date & Time</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@3"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@2.0.1/dist/chartjs-plugin-annotation.min.js"></script>
-  <style>
-    body{font-family:Segoe UI,Roboto,Arial;margin:24px;background:#f7f9fc;color:#111}
-    .container{display:flex;gap:20px;flex-wrap:wrap;}
-    .card{background:#fff;padding:18px;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,0.06);max-width:720px;flex:1;}
-    .graph-card{min-width:600px;flex:2;}
-    label{display:block;margin:10px 0 6px}
-    input{padding:8px 10px;width:100%;box-sizing:border-box;border-radius:6px;border:1px solid #ddd}
-    button{margin-top:12px;padding:10px 14px;border-radius:8px;border:0;background:#007bff;color:#fff;cursor:pointer}
-    pre{background:#0b1220;color:#d6f0ff;padding:12px;border-radius:6px;overflow:auto}
-    .msg{margin-top:12px;padding:10px;border-radius:6px}
-    .ok{background:#e8fff1;color:#033d16}
-    .err{background:#fff4f4;color:#5a0b0b}
-    #phChart{width:100% !important;height:400px !important;}
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="card">
-      <h2>SOGTECH Data log</h2>
-      <p>Enter date as <code>DD/MM/YYYY</code> and time as <code>HH:MM:SS</code></p>
-
-      <label for="date">Date (DD/MM/YYYY)</label>
-      <input id="date" placeholder="11/08/2025" />
-
-      <label for="time">Time (HH:MM:SS)</label>
-      <input id="time" placeholder="11:14:00" />
-
-      <button id="btn">Search</button>
-
-      <div id="result"></div>
-    </div>
-
-    <div class="card graph-card">
-      <h2>pH Value Graph</h2>
-      <canvas id="phChart"></canvas>
-    </div>
-  </div>
-
-  <script>
-    // helper to format timestamp (ms) to DD/MM/YYYY HH:MM:SS (24h)
-    function formatDate24(ms) {
-      const d = new Date(ms);
-      const pad = (n) => n.toString().padStart(2,'0');
-      const dd = pad(d.getDate());
-      const mm = pad(d.getMonth()+1);
-      const yyyy = d.getFullYear();
-      const HH = pad(d.getHours());
-      const MM = pad(d.getMinutes());
-      const SS = pad(d.getSeconds());
-      return dd + '/' + mm + '/' + yyyy + ' ' + HH + ':' + MM + ':' + SS;
-    }
-
-    async function loadPhData() {
-      try {
-        const response = await fetch('/ph-data');
-        if (!response.ok) throw new Error('Network response was not ok');
-        
-        const data = await response.json();
-
-        // if no data -> show message & empty chart
-        if (!Array.isArray(data) || data.length === 0) {
-          console.warn('No pH data available (or all filtered as junk).');
-        }
-
-        // Build date markers: for each date (DD/MM/YYYY) keep earliest timestamp value
-        const dateFirstTs = {};
-        data.forEach(item => {
-          // item.x expected "DD/MM/YYYY HH:MM:SS"
-          const [datePart, timePart] = item.x.split(' ');
-          if (!datePart || !timePart) return;
-          // create a Date object from the string (we can't rely on Date.parse because of format)
-          // parse parts manually to get timestamp (ms)
-          const dParts = datePart.split('/');
-          const tParts = timePart.split(':');
-          if (dParts.length !== 3 || tParts.length !== 3) return;
-          const day = parseInt(dParts[0],10);
-          const mon = parseInt(dParts[1],10) - 1; // JS month 0-based
-          const yr = parseInt(dParts[2],10);
-          const hh = parseInt(tParts[0],10);
-          const mm = parseInt(tParts[1],10);
-          const ss = parseInt(tParts[2],10);
-          const ts = Date.UTC(yr, mon, day, hh, mm, ss);
-          if (!dateFirstTs[datePart] || ts < dateFirstTs[datePart]) {
-            dateFirstTs[datePart] = ts;
-          }
-          // convert data.x to ISO timestamp string (Chart adapter will accept numbers as ms)
-          // We'll replace item.x with ms for precise parsing
-          item.x = ts;
-        });
-
-        // Build annotation object expected by chartjs-plugin-annotation v2
-        const annotations = {};
-        let ai = 0;
-        for (const dateStr in dateFirstTs) {
-          const ts = dateFirstTs[dateStr];
-          annotations['dateLine' + ai] = {
-            type: 'line',
-            xMin: ts,
-            xMax: ts,
-            scaleID: 'x',
-            borderColor: 'rgba(100,100,100,0.6)',
-            borderWidth: 1,
-            label: {
-              enabled: true,
-              position: 'start',
-              content: dateStr,
-              rotation: 0,
-              backgroundColor: 'rgba(100,100,100,0.8)',
-              color: 'white',
-              font: { size: 11 },
-              yAdjust: -10
-            }
-          };
-          ai++;
-        }
-
-        // Ensure plugin is registered (the CDN UMD usually registers, but try to register common global if present)
-        try {
-          if (typeof chartjsPluginAnnotation !== 'undefined') {
-            // nothing — plugin is available, Chart should pick it up
-          } else if (typeof window['chartjs-plugin-annotation'] !== 'undefined') {
-            Chart.register(window['chartjs-plugin-annotation']);
-          } else if (typeof window.chartjsPluginAnnotation !== 'undefined') {
-            Chart.register(window.chartjsPluginAnnotation);
-          }
-        } catch (e) {
-          // ignore; plugin may already be registered
-        }
-
-        const ctx = document.getElementById('phChart').getContext('2d');
-
-        new Chart(ctx, {
-          type: 'line',
-          data: {
-            datasets: [{
-              label: 'pH Value',
-              data: data, // each item now { x: <ms timestamp>, y: <ph> }
-              borderColor: 'rgb(75, 192, 192)',
-              backgroundColor: 'rgba(75, 192, 192, 0.2)',
-              tension: 0.1,
-              pointRadius: 2,
-              pointHoverRadius: 5,
-              parsing: { xAxisKey: 'x', yAxisKey: 'y' }
-            }]
-          },
-          options: {
-            scales: {
-              x: {
-                type: 'time',
-                time: {
-                  parser: false,
-                  tooltipFormat: "dd/MM/yyyy HH:mm:ss",
-                  displayFormats: {
-                    hour: 'HH:mm',
-                    day: 'dd/MM',
-                    month: 'MM/yyyy'
-                  }
-                },
-                title: {
-                  display: true,
-                  text: 'Date and Time'
-                }
-              },
-              y: {
-                title: {
-                  display: true,
-                  text: 'pH Value'
-                },
-                suggestedMin: 0,
-                suggestedMax: 14
-              }
-            },
-            interaction: {
-              intersect: false,
-              mode: 'index'
-            },
-            plugins: {
-              annotation: {
-                annotations: annotations
-              },
-              tooltip: {
-                callbacks: {
-                  title: function(items) {
-                    // items[0].parsed.x is a timestamp (ms)
-                    if (!items || items.length === 0) return '';
-                    const ts = items[0].parsed.x;
-                    return formatDate24(ts);
-                  },
-                  label: function(item) {
-                    return 'pH: ' + item.parsed.y.toFixed(2);
-                  }
-                }
-              }
-            }
-          }
-        });
-
-      } catch (error) {
-        console.error('Error loading pH data:', error);
-      }
-    }
-
-    // Handle search functionality
-    document.getElementById('btn').addEventListener('click', function(){
-      const d = document.getElementById('date').value.trim();
-      const t = document.getElementById('time').value.trim();
-      const result = document.getElementById('result');
-      result.innerHTML = '<div class="msg">Searching…</div>';
-      if (!d || !t) { result.innerHTML = '<div class="msg err">Please enter both date and time.</div>'; return; }
-      fetch('/query?date=' + encodeURIComponent(d) + '&time=' + encodeURIComponent(t))
-        .then(r => r.json())
-        .then(j => {
-          if (j.found) {
-            result.innerHTML = '<div class="msg ok"><strong>Results at Given Date and Time:</strong></div>' +
-              '<pre>' +
-              'Date: ' + j.date + '\n' +
-              'Time: ' + j.time + '\n' +
-              'LED: ' + j.ledState + '\n' +
-              'Mode: ' + j.mode + '\n' +
-              'Temp(C): ' + j.temperature_C + '\n' +
-              'LuxControl: ' + j.luxControl + '\n' +
-              'TargetLux: ' + j.targetLux + '\n' +
-              'Approx_PPFD: ' + j.approxPPFD + '\n' +
-              'Error_Margin: ' + j.errorMargin + '\n' +
-              'phValue: ' + j.phValue + '\n' +
-              'phVoltage: ' + j.phVoltage +
-              '</pre>';
-          } else {
-            result.innerHTML = '<div class="msg err">No data found — try again (or row filtered as junk).</div>';
-          }
-        })
-        .catch(err => {
-          result.innerHTML = '<div class="msg err">Request failed: ' + err + '</div>';
-        });
-    });
-
-    // Load pH data when page loads
-    document.addEventListener('DOMContentLoaded', loadPhData);
-  </script>
-</body>
-</html>
-)rawliteral";
-
-void handleRoot() {
-  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-  server.send_P(200, "text/html", index_html);
-}
-
-void handlePhData() {
-  if (!SD.exists(FILENAME)) {
-    server.send(404, "application/json", "[]");
-    return;
-  }
-
-  File file = SD.open(FILENAME, FILE_READ);
-  if (!file) {
-    server.send(500, "application/json", "[]");
-    return;
-  }
-
-  // Skip header and BOM
-  String header = readLine(file);
-  header = removeUTF8BOM(header);
-
-  String json = "[";
-  bool firstEntry = true;
-
-  while (file.available()) {
-    String line = readLine(file);
-    if (line.length() == 0) continue;
-    
-    LogEntry entry;
-    if (parseRow(line, entry)) {
-      if (!firstEntry) {
-        json += ",";
-      }
-      firstEntry = false;
-      
-      // Format: {x: <ms timestamp>, y: 7.2}
-      // We output MS timestamp (number) so client parses easily and we avoid locale parsing issues
-      // Convert DD/MM/YYYY HH:MM:SS to UTC ms (consistent with client conversion)
-      int day = entry.date.substring(0,2).toInt();
-      int month = entry.date.substring(3,5).toInt();
-      int year = entry.date.substring(6,10).toInt();
-      int hour = entry.time.substring(0,2).toInt();
-      int min = entry.time.substring(3,5).toInt();
-      int sec = entry.time.substring(6,8).toInt();
-      // We'll construct a timestamp in UTC milliseconds using a simple formula:
-      // Note: standard C++ timegm isn't available on ESP; output a simplified ISO string for client parsing.
-      // To keep things robust we will produce a UTC ISO string for client to convert.
-      char buf[32];
-      // Make ISO-like: "YYYY-MM-DDTHH:MM:SSZ"
-      snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", year, month, day, hour, min, sec);
-      String iso = String(buf);
-
-      // We still emit x as the original DD/MM/YYYY HH:MM:SS for backward compatibility in case client expects it,
-      // but we will also emit an isoX field with canonical timestamp string.
-      // However the client snippet in this sketch expects ms timestamps. To avoid heavy timestamp math on ESP,
-      // emit the ISO timestamp and the client code earlier attempts to parse into ms.
-      // To keep it simple: emit x as "DD/MM/YYYY HH:MM:SS" — the client code will convert to ms.
-      json += "{\"x\":\"" + entry.date + " " + entry.time + "\",\"y\":" + String(entry.phValue, 2) + "}";
-    }
-  }
-  
-  json += "]";
-  file.close();
-  
-  server.send(200, "application/json", json);
-}
-
-void handleQuery() {
-  String qDate = server.arg("date");
-  String qTime = server.arg("time");
-
-  // Quick sanity: require non-empty
-  if (qDate.length() == 0 || qTime.length() == 0) {
-    server.send(400, "application/json", "{\"found\":false,\"msg\":\"missing date/time\"}");
-    return;
-  }
-
-  LogEntry row;
-  bool ok = findRowByDateTime(qDate, qTime, row);
-  if (ok) {
-    // build JSON response (manual, small)
-    String json = "{";
-    json += "\"found\":true,";
-    json += "\"date\":\"" + row.date + "\",";
-    json += "\"time\":\"" + row.time + "\",";
-    json += "\"ledState\":\"" + row.ledState + "\",";
-    json += "\"mode\":\"" + row.mode + "\",";
-    json += "\"temperature_C\":\"" + String(row.temperature_C, 2) + "\",";
-    json += "\"luxControl\":\"" + row.luxControl + "\",";
-    json += "\"targetLux\":\"" + String(row.targetLux) + "\",";
-    json += "\"approxPPFD\":\"" + String(row.approxPPFD) + "\",";
-    json += "\"errorMargin\":\"" + row.errorMargin + "\",";
-    json += "\"phValue\":\"" + String(row.phValue, 2) + "\",";
-    json += "\"phVoltage\":\"" + String(row.phVoltage, 2) + "\"";
-    json += "}";
-    server.send(200, "application/json", json);
-  } else {
-    // if not found or filtered out as junk -- return not found
-    server.send(200, "application/json", "{\"found\":false}");
-  }
-}
+// Forward
+bool setupBH1750();
+bool readBH1750(float &outLux);
+void startPWM();
+void applyDuty(int d);
+String buildPage();
+String jsonStatus();
 
 void setup() {
   Serial.begin(115200);
-  delay(500);
-  Serial.println();
-  Serial.println("SD + WebServer search example");
+  delay(100);
 
-  // start WiFi
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.printf("Connecting WiFi '%s' ...\n", WIFI_SSID);
-  int tries = 0;
-  while (WiFi.status() != WL_CONNECTED && tries < 30) {
-    delay(500);
-    Serial.print('.');
-    tries++;
-  }
-  Serial.println();
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("IP: ");
-    Serial.println(WiFi.localIP());
+  Serial.println("\n=== Lux-only ESP32 Controller ===");
+
+  // I2C
+  Wire.begin(21, 22);
+  Wire.setClock(100000);
+
+  // PWM init
+  startPWM();
+  applyDuty(duty);
+  Serial.printf("Starting PWM, duty=%d\n", duty);
+
+  // Try initialize BH1750
+  if (!setupBH1750()) {
+    Serial.println("BH1750 init failed (will retry during operation).");
   } else {
-    Serial.println("WiFi not connected — continuing in AP-less mode (you can still use IP if set).");
+    Serial.println("BH1750 initialized.");
   }
 
-  // init SD
-  if (!SD.begin(CS_PIN)) {
-    Serial.println("ERROR: SD.begin() failed — check wiring and CS pin.");
-    // still continue so user can debug WiFi or fix SD
-  } else {
-    Serial.println("SD initialized.");
-    if (!SD.exists(FILENAME)) {
-      Serial.printf("Warning: %s not found on SD card.\n", FILENAME);
+  // Start SoftAP
+  WiFi.softAP(AP_SSID, AP_PASS);
+  IPAddress ip = WiFi.softAPIP();
+  Serial.printf("AP started. Connect to SSID '%s' (pass '%s') and open http://%s/\n", AP_SSID, AP_PASS, ip.toString().c_str());
+
+  // Web routes
+  server.on("/", HTTP_GET, [](){ server.send(200, "text/html", buildPage()); });
+  server.on("/ledStatus", HTTP_GET, []() {
+    server.send(200, "application/json", jsonStatus());
+  });
+  server.on("/ledBrightness", HTTP_GET, []() {
+    if (server.hasArg("value")) {
+      String v = server.arg("value");
+      int val = constrain(v.toInt(), 0, 255);
+      duty = val;
+      // manual adjustment disables lux control
+      luxEnabled = false;
+      applyDuty(duty);
+      Serial.printf("Manual brightness set: %d\n", duty);
     }
-  }
+    server.send(200, "text/plain", "OK");
+  });
+  server.on("/ledToggle", HTTP_GET, []() {
+    ledState = !ledState;
+    applyDuty(ledState ? duty : 0);
+    Serial.printf("LED toggled, now %s\n", ledState ? "ON" : "OFF");
+    server.send(200, "text/plain", "OK");
+  });
+  server.on("/setLuxTarget", HTTP_GET, []() {
+    if (server.hasArg("value")) {
+      luxTarget = server.arg("value").toFloat();
+    }
+    if (server.hasArg("enabled")) {
+      luxEnabled = (server.arg("enabled").toInt() != 0);
+    }
+    Serial.printf("Set lux target %.1f, enabled=%d\n", luxTarget, luxEnabled ? 1 : 0);
+    server.send(200, "text/plain", "OK");
+  });
 
-  // HTTP routes
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/query", HTTP_GET, handleQuery);
-  server.on("/ph-data", HTTP_GET, handlePhData);
   server.begin();
   Serial.println("HTTP server started.");
 }
 
 void loop() {
   server.handleClient();
+
+  // Attempt BH1750 reinit if not initialized
+  if (!bh1750Initialized) {
+    if (millis() - lastLuxRead > 5000) { // try occasionally
+      if (setupBH1750()) {
+        bh1750Initialized = true;
+      }
+      lastLuxRead = millis();
+    }
+  }
+
+  // periodic lux read
+  if (millis() - lastLuxRead >= LUX_READ_INTERVAL) {
+    lastLuxRead = millis();
+    float luxVal = 0;
+    if (bh1750Initialized && readBH1750(luxVal)) {
+      latestLux = luxVal;
+      latestPPFD = luxTarget * CONVERSION_FACTOR; // keep same style as original
+      // Auto-tune PWM if lux control enabled and LED is ON
+      if (luxEnabled && ledState) {
+        static unsigned long lastAdjust = 0;
+        const unsigned long fastInterval = 20;  // ms
+        const unsigned long slowInterval = 50;  // ms
+
+        unsigned long now = millis();
+        float target = luxTarget;
+        int delta = 0;
+        unsigned long interval;
+
+        if (luxVal < target - margin) {
+          delta = +1;
+          interval = fastInterval;
+        } else if (luxVal > target + margin) {
+          delta = -1;
+          interval = fastInterval;
+        } else if (luxVal < target) {
+          delta = +1;
+          interval = slowInterval;
+        } else {
+          delta = -1;
+          interval = slowInterval;
+        }
+
+        if (now - lastAdjust >= interval) {
+          int newDuty = constrain(duty + delta, 0, 255);
+          if (newDuty != duty) {
+            duty = newDuty;
+            applyDuty(duty);
+            Serial.printf("Auto duty adjust -> %d (Lux %.1f, target %.1f)\n", duty, luxVal, target);
+          }
+          lastAdjust = now;
+        }
+      }
+    } else {
+      // read failed: mark not initialized and will retry init in background
+      bh1750Initialized = false;
+      Serial.println("BH1750 read failed; will retry init.");
+    }
+  }
+
+  // small yield
+  delay(10);
+}
+
+
+// ---------- Functions ----------
+
+void startPWM() {
+  ledcSetup(PWM_CHANNEL, PWM_FREQ, PWM_RES);
+  ledcAttachPin(LED_PIN, PWM_CHANNEL);
+}
+
+void applyDuty(int d) {
+  if (!ledState) {
+    ledcWrite(PWM_CHANNEL, 0);
+  } else {
+    ledcWrite(PWM_CHANNEL, d);
+  }
+}
+
+// BH1750 init: power on + reset
+bool setupBH1750() {
+  Wire.beginTransmission(BH1750_ADDR);
+  Wire.write(0x01); // POWER ON
+  uint8_t err = Wire.endTransmission();
+  if (err != 0) {
+    Serial.printf("BH1750 init I2C ack error: %u\n", err);
+    return false;
+  }
+  // optional reset
+  Wire.beginTransmission(BH1750_ADDR);
+  Wire.write(0x07);
+  Wire.endTransmission();
+  bh1750Initialized = true;
+  return true;
+}
+
+// one-shot high-res read (0x10) -> returns lux in outLux
+bool readBH1750(float &outLux) {
+  Wire.beginTransmission(BH1750_ADDR);
+  Wire.write(0x10); // High-resolution one-shot
+  uint8_t err = Wire.endTransmission();
+  if (err != 0) {
+    Serial.printf("BH1750 cmd write err: %u\n", err);
+    return false;
+  }
+  delay(180); // datasheet ~120ms; add margin
+  int available = Wire.requestFrom(BH1750_ADDR, (uint8_t)2);
+  if (available != 2) {
+    Serial.printf("BH1750 read bytes mismatch: %d\n", available);
+    return false;
+  }
+  uint16_t raw = (uint16_t(Wire.read()) << 8) | uint16_t(Wire.read());
+  outLux = raw / 1.2F;
+  return true;
+}
+
+// Build minimal page with slider, checkbox, live lux + ppfd
+String buildPage() {
+  String html;
+  html.reserve(6000);
+  html += "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'/><title>Lux Controller</title>";
+  html += "<style>"
+          "body{font-family:Arial,Helvetica,sans-serif;margin:18px;background:#f4fbff;color:#16324a}"
+          ".card{background:#fff;padding:16px;border-radius:10px;box-shadow:0 8px 20px rgba(0,0,0,0.06);max-width:900px;margin:10px auto}"
+          "h1{color:#2A5C8A;text-align:center}"
+          ".row{display:flex;gap:12px;flex-wrap:wrap}"
+          ".col{flex:1;min-width:220px}"
+          ".status{font-size:1.2rem;font-weight:700;color:#243b52}"
+          "label{display:flex;align-items:center;gap:8px;font-weight:600}"
+          "input[type=range]{width:100%}"
+          "button{padding:10px;border-radius:8px;border:0;background:#2A5C8A;color:#fff;font-weight:700;cursor:pointer}"
+          ".small{font-size:0.9rem;color:#556b7a}"
+          "</style></head><body>";
+  html += "<div class='card'><h1>Lux Controller</h1>";
+  html += "<div class='row'>";
+  html += "<div class='col'><p class='small'>LED State</p><p id='ledState' class='status'>--</p></div>";
+  html += "<div class='col'><p class='small'>Brightness</p><p id='ledBrightness' class='status'>--%</p></div>";
+  html += "<div class='col'><p class='small'>Current Lux</p><p id='luxValue' class='status'>--</p></div>";
+  html += "</div><hr/>";
+  html += "<div class='card' style='box-shadow:none;margin:8px 0;padding:12px'>";
+  html += "<label><input type='checkbox' id='luxCheckbox' onchange='toggleLuxControl()'/> Enable Lux Control</label>";
+  html += "<div style='margin-top:8px;display:flex;gap:8px;align-items:center'>";
+  html += "<input id='luxTargetInput' type='number' placeholder='Target Lux' style='flex:1;padding:8px;border-radius:6px;border:1px solid #ddd' />";
+  html += "<button onclick='setLuxTarget()'>Set Target</button></div>";
+  html += "</div>";
+  html += "<div class='card' style='box-shadow:none;margin:8px 0;padding:12px'>";
+  html += "<p class='small'>Manual Brightness</p>";
+  html += "<input id='brightnessSlider' type='range' min='0' max='100' value='0' oninput='setBrightness()' />";
+  html += "<div style='display:flex;justify-content:space-between;margin-top:8px'><span>0%</span><span>50%</span><span>100%</span></div>";
+  html += "<div style='margin-top:10px'><button onclick='toggleLED()'>Toggle LED</button></div>";
+  html += "</div>";
+  html += "</div>";
+  html += "<script>"
+          "let ignorePollUntil=0; let isAdjusting=false;"
+          "document.getElementById('brightnessSlider').addEventListener('mousedown',()=>isAdjusting=true);"
+          "document.getElementById('brightnessSlider').addEventListener('mouseup',()=>isAdjusting=false);"
+          "function fetchLEDStatus(){fetch('/ledStatus').then(r=>r.json()).then(data=>{"
+          "document.getElementById('ledState').innerText = data.ledState ? 'ON' : 'OFF';"
+          "const p = Math.round((data.ledBrightness/2.55));"
+          "document.getElementById('ledBrightness').innerText = p + '%';"
+          "if(!isAdjusting) document.getElementById('brightnessSlider').value = p;"
+          "document.getElementById('luxValue').innerText = Math.round(data.lux||0);"
+          "document.getElementById('luxCheckbox').checked = !!data.luxEnabled;"
+          "document.getElementById('luxTargetInput').value = data.luxTarget||0;"
+          "}).catch(e=>{});}"
+          "function setBrightness(){const s=document.getElementById('brightnessSlider');const pct=s.value;document.getElementById('ledBrightness').innerText = pct+'%';ignorePollUntil=Date.now()+600;"
+          "clearTimeout(window._brTimer);window._brTimer=setTimeout(()=>{const val=Math.round((pct/100)*255);fetch('/ledBrightness?value='+val);},250)}"
+          "function toggleLED(){fetch('/ledToggle').then(()=>fetchLEDStatus());}"
+          "function toggleLuxControl(){const checked=document.getElementById('luxCheckbox').checked;const val=document.getElementById('luxTargetInput').value||0;fetch('/setLuxTarget?value='+encodeURIComponent(val)+'&enabled='+(checked?1:0)).then(()=>fetchLEDStatus());}"
+          "function setLuxTarget(){const v=document.getElementById('luxTargetInput').value||0;fetch('/setLuxTarget?value='+encodeURIComponent(v)+'&enabled=1').then(()=>{document.getElementById('luxCheckbox').checked=true;fetchLEDStatus();});}"
+          "setInterval(()=>{if(Date.now()>ignorePollUntil) fetchLEDStatus();},1000);window.onload=fetchLEDStatus;"
+          "</script>";
+  html += "</body></html>";
+  return html;
+}
+
+String jsonStatus() {
+  // Build a small JSON string
+  String s = "{";
+  s += "\"ledState\":";
+  s += (ledState ? "true" : "false");
+  s += ",\"ledBrightness\":";
+  s += String(duty);
+  s += ",\"lux\":";
+  s += String(latestLux, 1);
+  s += ",\"luxTarget\":";
+  s += String(luxTarget, 1);
+  s += ",\"luxEnabled\":";
+  s += (luxEnabled ? "true" : "false");
+  s += ",\"ppfd\":";
+  s += String(latestPPFD, 2);
+  s += "}";
+  return s;
 }
